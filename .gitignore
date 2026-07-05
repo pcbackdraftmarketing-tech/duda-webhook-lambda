@@ -1,0 +1,36 @@
+# Secrets
+.env
+.env.*
+*.env
+secrets.json
+*accessKeys*
+*credentials*
+
+# Build artifacts
+*.zip
+function.zip
+lambda_package.zip
+package/
+
+# Test output
+response.json
+*.response.json
+
+# Python cache
+__pycache__/
+*.py[cod]
+*.pyc
+*.pyo
+
+# Virtual environment
+.venv/
+venv/
+env/
+
+# Editor
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db

@@ -1,0 +1,502 @@
+"""
+Duda Onboarding Form Webhook — Pure AWS Lambda Handler
+
+Architecture: async self-invoke pattern.
+  - Webhook path: verifies signature, self-invokes worker, returns 200 immediately.
+  - Worker path: does the Claude rewrite + Duda API updates on a fresh invocation
+    with its own timeout budget.
+
+IAM requirement:
+  This Lambda's execution role must have `lambda:InvokeFunction` on itself.
+
+Environment variables:
+  DUDA_API_USER          — Duda API username (basic auth)
+  DUDA_API_PASS          — Duda API password (basic auth)
+  DUDA_WEBHOOK_SECRET    — shared secret for HMAC signature verification.
+                           If unset, webhook verification is SKIPPED and a
+                           warning is logged — do not run this way in prod.
+  ANTHROPIC_API_KEY      — Anthropic API key
+"""
+
+import base64
+import hashlib
+import hmac
+import json
+import logging
+import os
+from typing import Any
+from urllib.parse import urlparse
+
+import anthropic
+import boto3
+import requests
+
+log = logging.getLogger()
+log.setLevel(logging.INFO)
+
+DUDA_USER = os.environ["DUDA_API_USER"]
+DUDA_PASS = os.environ["DUDA_API_PASS"]
+DUDA_WEBHOOK_SECRET = os.environ.get("DUDA_WEBHOOK_SECRET", "")
+ANTHROPIC_KEY = os.environ["ANTHROPIC_API_KEY"]
+
+DUDA_BASE = "https://api.duda.co/api"
+_creds = base64.b64encode(f"{DUDA_USER}:{DUDA_PASS}".encode()).decode()
+
+duda_session = requests.Session()
+duda_session.headers.update({
+    "Authorization": f"Basic {_creds}",
+    "Content-Type": "application/json",
+})
+
+# Explicit timeout so a hung Anthropic call doesn't wedge the worker.
+claude = anthropic.Anthropic(api_key=ANTHROPIC_KEY, timeout=20.0)
+
+# Reused across warm invocations.
+lambda_client = boto3.client("lambda")
+
+# ---------------------------------------------------------------------------
+# Field mapping — form label → target + key
+# ---------------------------------------------------------------------------
+FIELD_MAP = {
+    # → Business Info
+    "Business Name":        {"target": "business_info", "key": "business_name"},
+    "Business Email":       {"target": "business_info", "key": "email"},
+    "Business Phone":       {"target": "business_info", "key": "phone"},
+    "Street Address":       {"target": "business_info", "key": "street"},
+    "City":                 {"target": "business_info", "key": "city"},
+    "State":                {"target": "business_info", "key": "state"},
+    "Zip Code":             {"target": "business_info", "key": "zip"},
+    "Business Hours":       {"target": "business_info", "key": "hours"},
+    "Facebook":             {"target": "business_info", "key": "facebook"},
+    "Instagram":            {"target": "business_info", "key": "instagram"},
+    "Google Business":      {"target": "business_info", "key": "google"},
+    "LinkedIn":             {"target": "business_info", "key": "linkedin"},
+
+    # → Content Library (Claude rewrites these)
+    "Business Industry":    {"target": "content_library", "key": "business_industry"},
+    "Services Summary":     {"target": "content_library", "key": "services_summary"},
+    "Business Value Hook":  {"target": "content_library", "key": "business_value_hook"},
+    "Tagline":              {"target": "content_library", "key": "tagline"},
+    "Target Audience":      {"target": "content_library", "key": "target_audience"},
+    "Service Area":         {"target": "content_library", "key": "service_area"},
+
+    # → Content Library (pass-through, no rewrite)
+    "Owner Name":           {"target": "content_library", "key": "owner_name"},
+    "Owner Phone":          {"target": "content_library", "key": "owner_phone"},
+    "Has Existing Site":    {"target": "content_library", "key": "has_existing_site"},
+    "Current Site URL":     {"target": "content_library", "key": "current_site_url"},
+    "Site Strategy":        {"target": "content_library", "key": "site_strategy"},
+    "Design References":    {"target": "content_library", "key": "design_references"},
+    "Required Pages":       {"target": "content_library", "key": "required_pages"},
+    "Logo Option":          {"target": "content_library", "key": "logo_option"},
+    "Logo Link":            {"target": "content_library", "key": "logo_link"},
+    "Images Link":          {"target": "content_library", "key": "images_link"},
+    "Designer Notes":       {"target": "content_library", "key": "designer_notes"},
+    "Other Social":         {"target": "content_library", "key": "other_social"},
+}
+
+# Case- and whitespace-insensitive lookup for robustness against form edits.
+_FIELD_MAP_NORMALIZED = {k.strip().lower(): v for k, v in FIELD_MAP.items()}
+
+# Fields Claude should rewrite.
+REWRITE_KEYS = {
+    "services_summary",
+    "business_value_hook",
+    "business_industry",
+    "tagline",
+    "target_audience",
+    "service_area",
+}
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+def response(status: int, body: dict) -> dict:
+    return {
+        "statusCode": status,
+        "headers": {
+            "Content-Type": "application/json",
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Headers": "Content-Type",
+            "Access-Control-Allow-Methods": "POST, OPTIONS",
+        },
+        "body": json.dumps(body),
+    }
+
+
+def _coerce_value(raw: Any) -> str:
+    """Turn any Duda field value (str, list, dict, None) into a stripped string.
+
+    Duda field types vary: text -> str, multi-select -> list, file upload -> dict.
+    """
+    if raw is None:
+        return ""
+    if isinstance(raw, list):
+        return ", ".join(str(v).strip() for v in raw if v is not None)
+    if isinstance(raw, dict):
+        # File uploads and structured fields — pick the most useful member.
+        return str(raw.get("url") or raw.get("value") or raw.get("name") or "").strip()
+    return str(raw).strip()
+
+
+def parse_form_fields(form_data: list) -> tuple[dict, dict]:
+    business_info: dict = {}
+    content_library: dict = {}
+    for field in form_data:
+        raw_label = field.get("label") or field.get("name") or ""
+        label = raw_label.strip().lower()
+        value = _coerce_value(field.get("value"))
+        if not value:
+            continue
+        mapping = _FIELD_MAP_NORMALIZED.get(label)
+        if not mapping:
+            log.warning(f"Unmapped field ignored: '{raw_label}'")
+            continue
+        target = business_info if mapping["target"] == "business_info" else content_library
+        target[mapping["key"]] = value
+    return business_info, content_library
+
+
+def _extract_social_handle(url_or_handle: str) -> str:
+    """Extract the account handle from a social URL or return a bare handle as-is.
+
+    Handles common patterns:
+      https://facebook.com/mybusiness/         -> mybusiness
+      https://www.instagram.com/mybiz?ref=x    -> mybiz
+      facebook.com/mybusiness                   -> mybusiness
+      @mybusiness                               -> mybusiness
+      mybusiness                                -> mybusiness
+    """
+    val = (url_or_handle or "").strip()
+    if not val:
+        return ""
+    # Bare handle (possibly with @) — no path separators, no scheme.
+    if "://" not in val and "/" not in val and "." not in val:
+        return val.lstrip("@")
+    # Ensure urlparse sees a scheme so netloc/path split correctly.
+    if "://" not in val:
+        val = "https://" + val
+    parsed = urlparse(val)
+    segments = [s for s in parsed.path.split("/") if s]
+    return segments[0].lstrip("@") if segments else ""
+
+
+# ---------------------------------------------------------------------------
+# Duda webhook signature verification
+# ---------------------------------------------------------------------------
+def verify_duda_signature(body_raw: str, headers: dict) -> bool:
+    """Verify Duda webhook HMAC-SHA256 signature.
+
+    NOTE: The exact header name and signing scheme should be confirmed against
+    your Duda webhook configuration — Duda's docs list the header as
+    `x-duda-signature` in most integrations, but older webhook types use
+    different names. If your setup differs, adjust the header lookup below.
+    """
+    if not DUDA_WEBHOOK_SECRET:
+        log.warning("DUDA_WEBHOOK_SECRET not set — accepting webhook without verification.")
+        return True
+
+    # HTTP header names are case-insensitive.
+    lower_headers = {k.lower(): v for k, v in (headers or {}).items()}
+    provided = (
+        lower_headers.get("x-duda-signature")
+        or lower_headers.get("x-webhook-signature")
+        or ""
+    )
+    if not provided:
+        return False
+
+    # Some providers prefix hex signatures with "sha256=" — strip if present.
+    provided_clean = provided.split("=", 1)[-1] if "=" in provided else provided
+
+    expected = hmac.new(
+        DUDA_WEBHOOK_SECRET.encode(),
+        body_raw.encode(),
+        hashlib.sha256,
+    ).hexdigest()
+
+    return hmac.compare_digest(expected, provided_clean)
+
+
+# ---------------------------------------------------------------------------
+# Duda API
+# ---------------------------------------------------------------------------
+def duda_update_business_info(site_name: str, data: dict) -> None:
+    base_url = f"{DUDA_BASE}/sites/multiscreen/{site_name}/content"
+    payload: dict[str, Any] = {}
+
+    if data.get("business_name"):
+        payload["business_data"] = {"name": data["business_name"]}
+
+    location: dict[str, Any] = {}
+
+    if data.get("phone"):
+        location["phones"] = [{"phoneNumber": data["phone"], "label": "Phone"}]
+    if data.get("email"):
+        location["emails"] = [{"emailAddress": data["email"], "label": "Email"}]
+
+    # NOTE: Duda's `business_hours` field expects a structured array like
+    #   [{"days": ["MON","TUE",...], "from": "09:00", "to": "17:00"}]
+    # not a freeform string. Passing raw form input either silently corrupts
+    # existing hours or is rejected. Skipping until a hours-string parser
+    # is written; the intake team can populate hours manually.
+    # if data.get("hours"):
+    #     location["business_hours"] = parse_hours_string(data["hours"])
+
+    address: dict = {}
+    if data.get("street"):
+        address["streetAddress"] = data["street"]
+    if data.get("city"):
+        address["city"] = data["city"]
+    if data.get("state"):
+        address["region"] = data["state"]
+    if data.get("zip"):
+        address["postalCode"] = data["zip"]
+    if address:
+        location["address"] = address
+
+    socials: dict = {}
+    if data.get("facebook"):
+        socials["facebook"] = _extract_social_handle(data["facebook"])
+    if data.get("instagram"):
+        socials["instagram"] = _extract_social_handle(data["instagram"])
+    if data.get("linkedin"):
+        socials["linkedin"] = _extract_social_handle(data["linkedin"])
+    if data.get("google"):
+        # NOTE: `google_plus` is Duda's legacy key. Verify this still maps to
+        # the field your templates reference; if you use GBP separately, you
+        # may want to route this to a custom content library field instead.
+        socials["google_plus"] = _extract_social_handle(data["google"])
+    # Drop any empty handles that _extract_social_handle couldn't parse.
+    socials = {k: v for k, v in socials.items() if v}
+    if socials:
+        location["social_accounts"] = socials
+
+    if location:
+        payload["location_data"] = location
+
+    if not payload:
+        log.info(f"[{site_name}] No business info to update.")
+        return
+
+    log.info(f"[{site_name}] Updating business info: fields={list(payload.keys())}")
+    r = duda_session.post(base_url, json=payload, timeout=15)
+    if r.ok:
+        log.info(f"[{site_name}] Business info updated.")
+    else:
+        log.error(f"[{site_name}] Business info update failed: {r.status_code}: {r.text}")
+
+
+def duda_update_content_library(site_name: str, custom_texts: list) -> None:
+    payload = {"site_texts": {"custom": custom_texts}}
+    labels = [t["label"] for t in custom_texts]
+    log.info(f"[{site_name}] Updating content library: labels={labels}")
+    r = duda_session.post(
+        f"{DUDA_BASE}/sites/multiscreen/{site_name}/content",
+        json=payload, timeout=15,
+    )
+    if r.ok:
+        log.info(f"[{site_name}] Content library updated.")
+    else:
+        log.error(f"[{site_name}] Content library update failed: {r.status_code}: {r.text}")
+
+
+# ---------------------------------------------------------------------------
+# Claude rewrite
+# ---------------------------------------------------------------------------
+REWRITE_SYSTEM_PROMPT = """
+You are a professional copywriter for local service business websites.
+Rewrite raw client-submitted content to be polished, professional, and compelling.
+Rules:
+- NEVER invent details not in the original input
+- Improve grammar, tone, and clarity
+- Warm, trustworthy, and professional tone
+- Plain text only — no HTML, no markdown, no bullet symbols
+- services_summary: 2-3 short paragraphs max
+- business_value_hook: 1-2 punchy sentences
+- tagline: short and memorable, 10 words max
+- business_industry: short descriptive phrase only
+- service_area and target_audience: clean, natural phrasing
+Respond with ONLY valid JSON, no preamble, no markdown fences.
+"""
+
+
+def _parse_claude_json(raw: str) -> dict:
+    """Extract a JSON object from Claude's response.
+
+    Tolerant of leading/trailing prose or ```json fences even though the
+    system prompt forbids them — safer to parse defensively than to fail
+    a whole submission on a stray backtick.
+    """
+    raw = raw.strip()
+    if raw.startswith("```"):
+        raw = raw.strip("`")
+        if raw.lower().startswith("json"):
+            raw = raw[4:]
+        raw = raw.strip()
+    if not raw.startswith("{"):
+        start = raw.find("{")
+        end = raw.rfind("}") + 1
+        if start == -1 or end <= start:
+            raise ValueError("no JSON object found in Claude response")
+        raw = raw[start:end]
+    return json.loads(raw)
+
+
+def rewrite_with_claude(content_library: dict) -> dict:
+    """Rewrite rewritable fields via Claude. Returns original content on failure."""
+    to_rewrite = {
+        k: v for k, v in content_library.items()
+        if k in REWRITE_KEYS and v and len(v) > 5
+    }
+    if not to_rewrite:
+        log.info("Nothing to rewrite, skipping Claude.")
+        return content_library
+
+    log.info(f"Sending to Claude for rewrite: fields={list(to_rewrite.keys())}")
+
+    user_prompt = (
+        "Rewrite the following client-submitted content professionally.\n\n"
+        + json.dumps(to_rewrite, indent=2)
+        + "\n\nReturn ONLY a JSON object with the same keys and rewritten values. "
+        "Only include keys that were provided. Do not add or remove keys."
+    )
+
+    try:
+        message = claude.messages.create(
+            model="claude-sonnet-5",
+            max_tokens=1500,
+            # Adaptive thinking is on by default in Sonnet 5 and eats into
+            # max_tokens. This is a straight copy rewrite — no reasoning
+            # needed — so disable to keep output within budget and cost low.
+            thinking={"type": "disabled"},
+            system=REWRITE_SYSTEM_PROMPT,
+            messages=[{"role": "user", "content": user_prompt}],
+        )
+        raw = getattr(message.content[0], "text", "").strip()
+        rewritten = _parse_claude_json(raw)
+    except Exception as e:
+        log.exception(f"Claude rewrite failed, falling back to original content: {e}")
+        return content_library
+
+    # Only overwrite keys Claude actually returned; keep originals for the rest.
+    return {**content_library, **rewritten}
+
+
+# ---------------------------------------------------------------------------
+# Pipeline (runs in worker invocation, not the webhook invocation)
+# ---------------------------------------------------------------------------
+def process_form_submission(site_name: str, form_data: list) -> None:
+    log.info(f"[{site_name}] Pipeline started.")
+    try:
+        business_info, content_library = parse_form_fields(form_data)
+        log.info(
+            f"[{site_name}] Parsed: "
+            f"business_info_fields={list(business_info.keys())} "
+            f"content_fields={list(content_library.keys())}"
+        )
+
+        if business_info:
+            duda_update_business_info(site_name, business_info)
+
+        if content_library:
+            rewritten = rewrite_with_claude(content_library)
+            custom_texts = [
+                {"label": key, "text": value}
+                for key, value in rewritten.items()
+                if value
+            ]
+            if custom_texts:
+                duda_update_content_library(site_name, custom_texts)
+
+        log.info(f"[{site_name}] Pipeline complete.")
+    except Exception as e:
+        log.exception(f"[{site_name}] Pipeline error: {e}")
+
+
+# ---------------------------------------------------------------------------
+# Lambda handler — two paths, one function
+# ---------------------------------------------------------------------------
+def _handle_worker(event: dict) -> dict:
+    """Async worker path — invoked by the webhook handler."""
+    site_name = event["site_name"]
+    form_data = event["form_data"]
+    process_form_submission(site_name, form_data)
+    return {"status": "processed", "site_name": site_name}
+
+
+def _handle_webhook(event: dict, context) -> dict:
+    """Sync webhook path — verify, enqueue, return 200."""
+    method = event.get("requestContext", {}).get("http", {}).get("method", "")
+    if method == "OPTIONS":
+        return response(200, {"status": "ok"})
+
+    path = event.get("rawPath", event.get("path", "/"))
+    if path == "/health" or (not event.get("body") and not event.get("event_type")):
+        return response(200, {"status": "ok"})
+
+    body_raw = event.get("body", "{}")
+    if event.get("isBase64Encoded"):
+        try:
+            body_raw = base64.b64decode(body_raw).decode()
+        except Exception:
+            return response(400, {"error": "invalid base64"})
+    if not isinstance(body_raw, str):
+        body_raw = json.dumps(body_raw)
+
+    # Verify BEFORE parsing — signature covers the raw bytes.
+    if not verify_duda_signature(body_raw, event.get("headers", {})):
+        log.warning("Rejected webhook: invalid signature.")
+        return response(401, {"error": "invalid signature"})
+
+    try:
+        body = json.loads(body_raw)
+    except Exception:
+        return response(400, {"error": "invalid JSON"})
+
+    event_type = body.get("event_type")
+    site_name = body.get("resource_data", {}).get("site_name")
+    log.info(f"Webhook received: event_type={event_type} site_name={site_name}")
+
+    if event_type != "FORM_SUBMITTED":
+        return response(200, {"status": "ignored", "event_type": event_type})
+
+    if not site_name:
+        return response(200, {"status": "ignored", "reason": "missing site_name"})
+
+    form_data = body.get("resource_data", {}).get("form_data", [])
+    if not form_data:
+        return response(200, {"status": "ignored", "reason": "empty form_data"})
+
+    # Async self-invoke — returns immediately, worker runs on its own budget.
+    try:
+        lambda_client.invoke(
+            FunctionName=context.function_name,
+            InvocationType="Event",
+            Payload=json.dumps({
+                "_internal_task": "process_form",
+                "site_name": site_name,
+                "form_data": form_data,
+            }).encode(),
+        )
+    except Exception as e:
+        log.exception(f"Failed to enqueue worker for site {site_name}: {e}")
+        return response(500, {"error": "enqueue failed"})
+
+    return response(200, {"status": "accepted", "site_name": site_name})
+
+
+def handler(event, context):
+    # Worker path — recognized by internal marker set at self-invoke time.
+    if isinstance(event, dict) and event.get("_internal_task") == "process_form":
+        log.info(f"Worker invocation: site={event.get('site_name')}")
+        return _handle_worker(event)
+
+    # Webhook path — NOTE: do not log full event; it contains PII.
+    log.info(
+        f"Webhook invocation: "
+        f"path={event.get('rawPath', event.get('path', '/'))} "
+        f"method={event.get('requestContext', {}).get('http', {}).get('method', '')}"
+    )
+    return _handle_webhook(event, context)
