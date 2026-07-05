@@ -34,11 +34,22 @@ pip install -r requirements.txt --target $PACKAGE_DIR --quiet
 
 echo "📋 Copying source..."
 cp webhook_server.py $PACKAGE_DIR/
+cp welcome_email.html $PACKAGE_DIR/
 
 echo "🗜️  Zipping package..."
-cd $PACKAGE_DIR
-zip -r ../$ZIP_FILE . -x "*.pyc" -x "*__pycache__*" > /dev/null
-cd ..
+python -c "
+import zipfile, os, sys
+zf = zipfile.ZipFile('$ZIP_FILE', 'w', zipfile.ZIP_DEFLATED)
+for root, dirs, files in os.walk('$PACKAGE_DIR'):
+    dirs[:] = [d for d in dirs if d != '__pycache__']
+    for file in files:
+        if not file.endswith('.pyc'):
+            filepath = os.path.join(root, file)
+            arcname = os.path.relpath(filepath, '$PACKAGE_DIR')
+            zf.write(filepath, arcname)
+zf.close()
+print('Zip created successfully.')
+"
 
 echo "📁 Package size: $(du -sh $ZIP_FILE | cut -f1)"
 
@@ -49,6 +60,11 @@ if aws lambda get-function --function-name $FUNCTION_NAME --region $REGION > /de
         --function-name $FUNCTION_NAME \
         --zip-file fileb://$ZIP_FILE \
         --region $REGION > /dev/null
+
+    echo "Waiting for update to complete..."
+    aws lambda wait function-updated \
+        --function-name $FUNCTION_NAME \
+        --region $REGION
 
     aws lambda update-function-configuration \
         --function-name $FUNCTION_NAME \

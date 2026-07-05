@@ -53,6 +53,24 @@ claude = anthropic.Anthropic(api_key=ANTHROPIC_KEY, timeout=20.0)
 
 # Reused across warm invocations.
 lambda_client = boto3.client("lambda")
+ses_client = boto3.client("ses", region_name="us-east-1")
+
+NOTIFICATION_RECIPIENTS = [
+    "pcbackdraftmarketing@gmail.com",
+]
+NOTIFICATION_BCC = "pcbackdraftmarketing@gmail.com"
+NOTIFICATION_SENDER = "Backdraft Marketing Team <pcbackdraftmarketing@gmail.com>"
+REPLY_TO = "pcbackdraftmarketing@gmail.com"
+
+# Load welcome email template at cold start.
+_WELCOME_EMAIL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "welcome_email.html")
+try:
+    with open(_WELCOME_EMAIL_PATH, "r", encoding="utf-8") as _f:
+        _WELCOME_EMAIL_TEMPLATE = _f.read()
+    log.info("Welcome email template loaded.")
+except Exception as _e:
+    _WELCOME_EMAIL_TEMPLATE = ""
+    log.warning(f"Could not load welcome_email.html: {_e}")
 
 # ---------------------------------------------------------------------------
 # Field mapping — form label → target + key
@@ -385,6 +403,113 @@ def rewrite_with_claude(content_library: dict) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# SES notifications
+# ---------------------------------------------------------------------------
+def send_notification(site_name: str, business_info: dict, content_library: dict) -> None:
+    """Send an internal submission notification email via SES."""
+    business_name = business_info.get("business_name") or content_library.get("owner_name") or "Unknown"
+    owner = content_library.get("owner_name", "N/A")
+    phone = business_info.get("phone", "N/A")
+    email = business_info.get("email", "N/A")
+    industry = content_library.get("business_industry", "N/A")
+    service_area = content_library.get("service_area", "N/A")
+    services = content_library.get("services_summary", "N/A")
+    hook = content_library.get("business_value_hook", "N/A")
+    pages = content_library.get("required_pages", "N/A")
+    logo = content_library.get("logo_link", "N/A")
+    images = content_library.get("images_link", "N/A")
+    notes = content_library.get("designer_notes", "N/A")
+
+    subject = f"New Onboarding Submission: {business_name}"
+    body = f"""New client onboarding form submitted.
+
+SITE: {site_name}
+
+--- BUSINESS INFO ---
+Business Name:  {business_name}
+Owner:          {owner}
+Phone:          {phone}
+Email:          {email}
+Industry:       {industry}
+Service Area:   {service_area}
+
+--- SERVICES ---
+{services}
+
+--- VALUE HOOK ---
+{hook}
+
+--- WEBSITE SETUP ---
+Required Pages: {pages}
+Logo:           {logo}
+Images:         {images}
+
+--- DESIGNER NOTES ---
+{notes}
+"""
+    try:
+        ses_client.send_email(
+            Source=NOTIFICATION_SENDER,
+            Destination={
+                "ToAddresses": NOTIFICATION_RECIPIENTS,
+                "BccAddresses": [NOTIFICATION_BCC],
+            },
+            ReplyToAddresses=[REPLY_TO],
+            Message={
+                "Subject": {"Data": subject},
+                "Body": {"Text": {"Data": body}},
+            },
+        )
+        log.info(f"[{site_name}] Internal notification email sent.")
+    except Exception as e:
+        log.exception(f"[{site_name}] Failed to send notification email: {e}")
+
+
+def send_welcome_email(site_name: str, client_email: str, owner_name: str) -> None:
+    """Send a welcome email to the client via SES."""
+    if not client_email:
+        log.warning(f"[{site_name}] No client email found, skipping welcome email.")
+        return
+    if not _WELCOME_EMAIL_TEMPLATE:
+        log.warning(f"[{site_name}] Welcome email template not loaded, skipping.")
+        return
+
+    display_name = owner_name.split()[0] if owner_name else "there"
+    html_body = _WELCOME_EMAIL_TEMPLATE.replace("{{owner_name}}", display_name)
+
+    try:
+        ses_client.send_email(
+            Source=NOTIFICATION_SENDER,
+            Destination={
+                "ToAddresses": [client_email],
+                "BccAddresses": [NOTIFICATION_BCC],
+            },
+            ReplyToAddresses=[REPLY_TO],
+            Message={
+                "Subject": {"Data": "Welcome to Backdraft Marketing — We've Got You!"},
+                "Body": {
+                    "Html": {"Data": html_body},
+                    "Text": {"Data": (
+                        f"Hi {display_name},\n\n"
+                        "Thanks for submitting your onboarding form! We've received everything "
+                        "and we're already getting to work on your new website.\n\n"
+                        "What happens next:\n"
+                        "1. We'll build out your site based on your answers.\n"
+                        "2. A project coordinator will reach out within 2-3 business days with a preview link.\n"
+                        "3. If you have a logo, please email it to pcbackdraftmarketing@gmail.com\n\n"
+                        "Have questions? Just reply to this email.\n\n"
+                        "The Backdraft Marketing Team\n"
+                        "pcbackdraftmarketing@gmail.com"
+                    )},
+                },
+            },
+        )
+        log.info(f"[{site_name}] Welcome email sent to {client_email}.")
+    except Exception as e:
+        log.exception(f"[{site_name}] Failed to send welcome email: {e}")
+
+
+# ---------------------------------------------------------------------------
 # Pipeline (runs in worker invocation, not the webhook invocation)
 # ---------------------------------------------------------------------------
 def process_form_submission(site_name: str, form_data: list) -> None:
@@ -409,6 +534,11 @@ def process_form_submission(site_name: str, form_data: list) -> None:
             ]
             if custom_texts:
                 duda_update_content_library(site_name, custom_texts)
+
+        client_email = business_info.get("email", "")
+        owner_name = content_library.get("owner_name", "")
+        send_notification(site_name, business_info, content_library)
+        send_welcome_email(site_name, client_email, owner_name)
 
         log.info(f"[{site_name}] Pipeline complete.")
     except Exception as e:
