@@ -30,11 +30,21 @@ echo "🧹 Cleaning old build..."
 rm -rf $PACKAGE_DIR $ZIP_FILE
 
 echo "📦 Installing dependencies..."
-pip install -r requirements.txt --target $PACKAGE_DIR --quiet
+pip install -r requirements.txt \
+    --target $PACKAGE_DIR \
+    --platform manylinux2014_x86_64 \
+    --python-version 3.12 \
+    --only-binary=:all: \
+    --upgrade \
+    --quiet
 
 echo "📋 Copying source..."
 cp webhook_server.py $PACKAGE_DIR/
 cp welcome_email.html $PACKAGE_DIR/
+cp templates.yaml $PACKAGE_DIR/
+
+echo "🧹 Removing pycache directories..."
+find $PACKAGE_DIR -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
 
 echo "🗜️  Zipping package..."
 python -c "

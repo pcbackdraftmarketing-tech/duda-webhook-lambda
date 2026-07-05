@@ -30,6 +30,7 @@ from urllib.parse import urlparse
 import anthropic
 import boto3
 import requests
+import yaml
 
 log = logging.getLogger()
 log.setLevel(logging.INFO)
@@ -40,7 +41,18 @@ DUDA_WEBHOOK_SECRET = os.environ.get("DUDA_WEBHOOK_SECRET", "")
 ANTHROPIC_KEY = os.environ["ANTHROPIC_API_KEY"]
 
 DUDA_BASE = "https://api.duda.co/api"
+FALLBACK_TEMPLATE_SITE = "dfe8c020"  # Used if template selection fails
 _creds = base64.b64encode(f"{DUDA_USER}:{DUDA_PASS}".encode()).decode()
+
+# Load templates registry at cold start.
+_TEMPLATES_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "templates.yaml")
+try:
+    with open(_TEMPLATES_PATH, "r", encoding="utf-8") as _f:
+        TEMPLATES: dict = yaml.safe_load(_f) or {}
+    log.info(f"Templates registry loaded: {list(TEMPLATES.keys())}")
+except Exception as _e:
+    TEMPLATES = {}
+    log.warning(f"Could not load templates.yaml: {_e}")
 
 duda_session = requests.Session()
 duda_session.headers.update({
@@ -238,8 +250,138 @@ def verify_duda_signature(body_raw: str, headers: dict) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# Template selection
+# ---------------------------------------------------------------------------
+def _match_industry(user_industry: str) -> Optional[str]:
+    """Fuzzy-match user's industry input to a template collection key."""
+    if not user_industry or not TEMPLATES:
+        return None
+    normalized = user_industry.strip().lower()
+    for key in TEMPLATES.keys():
+        key_low = key.lower()
+        if key_low in normalized or normalized in key_low:
+            return key
+    return None
+
+
+def select_template(business_info: dict, content_library: dict) -> str:
+    """Pick the best Duda template site_name for this client.
+
+    Logic:
+      1. Match the client's industry to a template collection.
+      2. If the collection has one variant, use it.
+      3. If multiple, ask Claude to pick based on client info.
+      4. Fallback to FALLBACK_TEMPLATE_SITE if anything fails.
+    """
+    industry_input = content_library.get("business_industry", "")
+    matched_key = _match_industry(industry_input)
+
+    if not matched_key:
+        log.warning(f"No template collection matched industry '{industry_input}'. Using fallback.")
+        return FALLBACK_TEMPLATE_SITE
+
+    collection = TEMPLATES[matched_key]
+    variants = collection.get("variants", [])
+    if not variants:
+        log.warning(f"Collection '{matched_key}' has no variants. Using fallback.")
+        return FALLBACK_TEMPLATE_SITE
+
+    if len(variants) == 1:
+        chosen = variants[0].get("site_name") or FALLBACK_TEMPLATE_SITE
+        log.info(f"Single variant in '{matched_key}': using {chosen}")
+        return chosen
+
+    # Multiple variants — ask Claude to pick.
+    client_context = {
+        "business_name": business_info.get("business_name", ""),
+        "target_audience": content_library.get("target_audience", ""),
+        "service_area": content_library.get("service_area", ""),
+        "services_summary": content_library.get("services_summary", ""),
+        "business_value_hook": content_library.get("business_value_hook", ""),
+        "tagline": content_library.get("tagline", ""),
+    }
+    variants_summary = [
+        {
+            "id": v.get("id"),
+            "site_name": v.get("site_name"),
+            "name": v.get("name"),
+            "tagline": v.get("tagline"),
+            "description": v.get("description"),
+            "design_vibe": v.get("design_vibe"),
+            "ideal_client": v.get("ideal_client"),
+        }
+        for v in variants
+    ]
+
+    prompt = (
+        f"You are helping select a website template for a new client.\n\n"
+        f"CLIENT INFO:\n{json.dumps(client_context, indent=2)}\n\n"
+        f"AVAILABLE TEMPLATE VARIANTS:\n{json.dumps(variants_summary, indent=2)}\n\n"
+        "Choose the variant that best fits this client based on their business "
+        "characteristics, brand voice, and target audience. Return ONLY a JSON "
+        "object like: {\"site_name\": \"...\", \"reason\": \"one short sentence\"}"
+    )
+
+    try:
+        message = claude.messages.create(
+            model="claude-sonnet-5",
+            max_tokens=300,
+            thinking={"type": "disabled"},
+            messages=[{"role": "user", "content": prompt}],
+        )
+        raw = getattr(message.content[0], "text", "").strip()
+        # Simple JSON extraction
+        start = raw.find("{")
+        end = raw.rfind("}") + 1
+        if start >= 0 and end > start:
+            parsed = json.loads(raw[start:end])
+            chosen = parsed.get("site_name", "")
+            reason = parsed.get("reason", "")
+            valid_names = {v.get("site_name") for v in variants}
+            if chosen in valid_names:
+                log.info(f"Claude selected variant {chosen} — {reason}")
+                return chosen
+            log.warning(f"Claude returned invalid site_name '{chosen}'; using first variant.")
+    except Exception as e:
+        log.exception(f"Template selection via Claude failed: {e}")
+
+    # Fallback to first variant in the collection
+    return variants[0].get("site_name") or FALLBACK_TEMPLATE_SITE
+
+
+# ---------------------------------------------------------------------------
 # Duda API
 # ---------------------------------------------------------------------------
+def duda_create_site(business_name: str, template_site: str) -> str:
+    """Create a new Duda site by duplicating the given template.
+    Returns the new site_name, or empty string on failure.
+    """
+    import re
+    slug = re.sub(r"[^a-z0-9-]", "", business_name.lower().replace(" ", "-"))[:40] or "client-site"
+
+    url = f"{DUDA_BASE}/sites/multiscreen/duplicate/{template_site}"
+    log.info(f"Creating new Duda site from template {template_site} with slug '{slug}'")
+    try:
+        r = duda_session.post(url, params={"new_default_domain": slug}, timeout=60)
+    except Exception as e:
+        log.exception(f"Duda create site request failed: {e}")
+        return ""
+
+    if not r.ok:
+        log.error(f"Duda create site failed: {r.status_code}: {r.text}")
+        return ""
+
+    try:
+        new_site_name = r.json().get("site_name", "")
+    except Exception:
+        log.error(f"Duda create site returned non-JSON: {r.text}")
+        return ""
+
+    if new_site_name:
+        log.info(f"New site created: {new_site_name}")
+    return new_site_name
+
+
 def duda_update_business_info(site_name: str, data: dict) -> None:
     base_url = f"{DUDA_BASE}/sites/multiscreen/{site_name}/content"
     payload: dict[str, Any] = {}
@@ -496,10 +638,10 @@ def send_welcome_email(site_name: str, client_email: str, owner_name: str) -> No
                         "What happens next:\n"
                         "1. We'll build out your site based on your answers.\n"
                         "2. A project coordinator will reach out within 2-3 business days with a preview link.\n"
-                        "3. If you have a logo, please email it to pcbackdraftmarketing@gmail.com\n\n"
+                        "3. If you have a logo, please email it to backdraftmarketingllc@gmail.com\n\n"
                         "Have questions? Just reply to this email.\n\n"
                         "The Backdraft Marketing Team\n"
-                        "pcbackdraftmarketing@gmail.com"
+                        "backdraftmarketingllc@gmail.com"
                     )},
                 },
             },
@@ -513,14 +655,23 @@ def send_welcome_email(site_name: str, client_email: str, owner_name: str) -> No
 # Pipeline (runs in worker invocation, not the webhook invocation)
 # ---------------------------------------------------------------------------
 def process_form_submission(site_name: str, form_data: list) -> None:
-    log.info(f"[{site_name}] Pipeline started.")
+    log.info(f"[{site_name or 'NEW'}] Pipeline started.")
     try:
         business_info, content_library = parse_form_fields(form_data)
         log.info(
-            f"[{site_name}] Parsed: "
+            f"[{site_name or 'NEW'}] Parsed: "
             f"business_info_fields={list(business_info.keys())} "
             f"content_fields={list(content_library.keys())}"
         )
+
+        # If no site_name provided, create a new one from the best-matching template.
+        if not site_name:
+            business_name = business_info.get("business_name") or "client-site"
+            template_site = select_template(business_info, content_library)
+            site_name = duda_create_site(business_name, template_site)
+            if not site_name:
+                log.error("Failed to create Duda site; aborting pipeline.")
+                return
 
         if business_info:
             duda_update_business_info(site_name, business_info)
@@ -586,14 +737,11 @@ def _handle_webhook(event: dict, context) -> dict:
         return response(400, {"error": "invalid JSON"})
 
     event_type = body.get("event_type")
-    site_name = body.get("resource_data", {}).get("site_name")
-    log.info(f"Webhook received: event_type={event_type} site_name={site_name}")
+    site_name = body.get("resource_data", {}).get("site_name", "") or ""
+    log.info(f"Webhook received: event_type={event_type} site_name={site_name or '(none - will create new site)'}")
 
     if event_type != "FORM_SUBMITTED":
         return response(200, {"status": "ignored", "event_type": event_type})
-
-    if not site_name:
-        return response(200, {"status": "ignored", "reason": "missing site_name"})
 
     form_data = body.get("resource_data", {}).get("form_data", [])
     if not form_data:
