@@ -352,12 +352,52 @@ def select_template(business_info: dict, content_library: dict) -> str:
 # ---------------------------------------------------------------------------
 # Duda API
 # ---------------------------------------------------------------------------
-def duda_create_site(business_name: str, template_site: str) -> str:
-    """Create a new Duda site by duplicating the given template.
-    Returns the new site_name, or empty string on failure.
+def _slug_from_url(url: str) -> str:
+    """Extract a subdomain slug from an existing website URL.
+
+    Examples:
+      https://www.nexusplumbing.com/       -> nexusplumbing
+      http://NexusPlumbing.com/about       -> nexusplumbing
+      https://nexus-plumbing.godaddysites.com/ -> nexus-plumbing
     """
     import re
-    slug = re.sub(r"[^a-z0-9-]", "", business_name.lower().replace(" ", "-"))[:40] or "client-site"
+    if not url:
+        return ""
+    s = url.strip()
+    s = re.sub(r"^https?://", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"^www\.", "", s, flags=re.IGNORECASE)
+    s = re.split(r"[/?#]", s, 1)[0]      # drop path/query/fragment
+    s = s.split(".")[0]                   # drop TLD and any trailing labels
+    s = re.sub(r"[^a-z0-9-]", "", s.lower())
+    return s[:40]
+
+
+def _slug_from_business_name(name: str) -> str:
+    """Build a clean slug from the business name, no spaces or hyphens.
+
+    Example: 'Nexus Plumbing' -> 'nexusplumbing'
+    """
+    import re
+    if not name:
+        return ""
+    return re.sub(r"[^a-z0-9]", "", name.lower())[:40]
+
+
+def duda_create_site(business_name: str, template_site: str, existing_url: str = "") -> str:
+    """Create a new Duda site by duplicating the given template.
+
+    Slug priority for the new site's default subdomain:
+      1. Slug derived from the client's existing website URL, if provided.
+      2. Slug derived from the business name (spaces/punctuation stripped).
+      3. Literal 'client-site' as a last resort.
+
+    Returns the new site_name, or empty string on failure.
+    """
+    slug = (
+        _slug_from_url(existing_url)
+        or _slug_from_business_name(business_name)
+        or "client-site"
+    )
 
     url = f"{DUDA_BASE}/sites/multiscreen/duplicate/{template_site}"
     log.info(f"Creating new Duda site from template {template_site} with slug '{slug}'")
@@ -667,8 +707,13 @@ def process_form_submission(site_name: str, form_data: list) -> None:
         # If no site_name provided, create a new one from the best-matching template.
         if not site_name:
             business_name = business_info.get("business_name") or "client-site"
+            # Only use the client's existing URL if they said they have one.
+            has_existing = (content_library.get("has_existing_site", "") or "").strip().lower()
+            existing_url = ""
+            if has_existing in ("yes", "y", "true", "1"):
+                existing_url = content_library.get("current_site_url", "") or ""
             template_site = select_template(business_info, content_library)
-            site_name = duda_create_site(business_name, template_site)
+            site_name = duda_create_site(business_name, template_site, existing_url)
             if not site_name:
                 log.error("Failed to create Duda site; aborting pipeline.")
                 return
