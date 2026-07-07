@@ -391,6 +391,10 @@ def duda_create_site(business_name: str, template_site: str, existing_url: str =
       2. Slug derived from the business name (spaces/punctuation stripped).
       3. Literal 'client-site' as a last resort.
 
+    Dashboard display name priority:
+      1. Domain from the client's existing URL (e.g. 'nexusplumbing.com').
+      2. The business name as submitted.
+
     Returns the new site_name, or empty string on failure.
     """
     slug = (
@@ -419,7 +423,47 @@ def duda_create_site(business_name: str, template_site: str, existing_url: str =
 
     if new_site_name:
         log.info(f"New site created: {new_site_name}")
+        # Update the subdomain prefix so the dashboard shows the client's
+        # domain slug or business name instead of the inherited template
+        # name (e.g. "plumbing-modern-template-1b16d6…").
+        # Priority: currentSiteUrl slug → businessName slug
+        dashboard_slug = (
+            _slug_from_url(existing_url)
+            or _slug_from_business_name(business_name)
+            or ""
+        )
+        if dashboard_slug:
+            _duda_update_site_label(new_site_name, dashboard_slug)
+
     return new_site_name
+
+
+def _duda_update_site_label(site_name: str, subdomain_prefix: str) -> None:
+    """Update the default_domain_prefix shown in the Duda dashboard.
+
+    The Duda Update Site endpoint (POST /sites/multiscreen/update/{site_name})
+    accepts `default_domain_prefix` (4-44 chars, alphanumeric + hyphens).
+    This is what the dashboard displays as the site label/subdomain.
+    """
+    url = f"{DUDA_BASE}/sites/multiscreen/update/{site_name}"
+    # Enforce Duda's 4-44 char constraint on default_domain_prefix.
+    clean = subdomain_prefix.strip()[:44]
+    if len(clean) < 4:
+        log.warning(
+            f"[{site_name}] Subdomain prefix '{clean}' too short (<4 chars), skipping rename."
+        )
+        return
+    payload = {"default_domain_prefix": clean}
+    log.info(f"[{site_name}] Updating default_domain_prefix to '{clean}'")
+    try:
+        r = duda_session.post(url, json=payload, timeout=15)
+        if r.ok:
+            log.info(f"[{site_name}] Site label updated successfully.")
+        else:
+            # Non-fatal — the site is still usable, just has the template name.
+            log.error(f"[{site_name}] Site label update failed: {r.status_code}: {r.text}")
+    except Exception as e:
+        log.exception(f"[{site_name}] Site label update request failed: {e}")
 
 
 def duda_update_business_info(site_name: str, data: dict) -> None:
